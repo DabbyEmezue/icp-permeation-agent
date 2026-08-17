@@ -1,0 +1,51 @@
+experiment_id: 2026-07-09__Test1
+raw_file: data/raw/2026-07-09__Test1.xlsx
+cell:
+  receiver_volume_ml: 90.0
+  sample_draw_ml: 1.0
+  membrane_area_cm2: 5.12
+dilution_factor: 10.0
+samples:
+  WS0:
+    role: calibration_blank
+  WS5 (0.01ppm):
+    role: calibrant
+    nominal_ppm: 0.01
+  WS4 (0.1ppm):
+    role: calibrant
+    nominal_ppm: 0.1
+  WS3 (0.5ppm):
+    role: calibrant
+    nominal_ppm: 0.5
+  WS2  (1ppm):
+    role: calibrant
+    nominal_ppm: 1.0
+  WS1 (10ppm):
+    role: calibrant
+    nominal_ppm: 10.0
+  Rinse:
+    role: rinse
+  SampleT0:
+    role: baseline
+    time_h: 0.0
+  T1:
+    role: sample
+    time_h: 1.0
+  T2:
+    role: sample
+    time_h: 2.0
+  T3:
+    role: sample
+    time_h: 3.0
+  T4:
+    role: sample
+    time_h: 4.0
+  T5:
+    role: sample
+    time_h: 4.1667
+  verify 0.02M 100x:
+    role: unknown
+policy:
+  below_loq: clip_zero
+  baseline_subtract: true
+  fit_window: auto
