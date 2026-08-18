@@ -30,11 +30,15 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+import pandas as pd
 import yaml
+from pydantic import ValidationError
 
 from compute import PermeationResult, compute
 from config import RunConfig, check_against_run, load_config, save_config
 from parse import IcpRun, load
+from qc import QCReport, run_qc
+from report import write_all
 from plots import render_all
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -52,6 +56,7 @@ class Session:
     result: Optional[PermeationResult] = None
     config_path: Optional[Path] = None
     figures: Dict[str, Path] = field(default_factory=dict)
+    qc: Optional[QCReport] = None
 
     def reset(self) -> None:
         self.__init__()
@@ -62,6 +67,21 @@ SESSION = Session()
 
 class ToolError(Exception):
     """Something the model should be told about and can act on."""
+
+
+def _display(path: Path) -> str:
+    """Project-relative when possible, absolute otherwise.
+
+    Path.relative_to raises when the target is outside ROOT, which happens
+    whenever RUNS_DIR or OUT_DIR is redirected (the eval sandbox does this).
+    Formatting a reply must never be able to fail after the real work has
+    already succeeded -- the caller sees an error, retries, and the retry
+    then collides with the file the first attempt actually wrote.
+    """
+    try:
+        return str(path.relative_to(ROOT))
+    except ValueError:
+        return str(path)
 
 
 # --- implementations --------------------------------------------------
@@ -91,25 +111,46 @@ def _inspect_workbook(path: str) -> dict:
     }
 
 
-def _save_run_config(config: dict) -> dict:
+def _save_run_config(config: dict, overwrite: bool = False) -> dict:
     """Validate a proposed config and write it to runs/.
 
     Pydantic is the gate here, not the JSON schema. If this raises, the
     message goes back to the model so it can fix its proposal.
+
+    Two refusals live here rather than in the system prompt, because a
+    model under pressure from a concurrent validation error will talk
+    itself out of a prompt rule but cannot talk itself out of a raise.
     """
     validated = RunConfig(**config)
     path = RUNS_DIR / f"{validated.experiment_id}.yaml"
-    save_config(validated, path)
 
-    SESSION.config = validated
-    SESSION.config_path = path
+    if path.exists() and not overwrite:
+        existing = load_config(path)
+        raise ToolError(
+            f"{path.name} already exists.\n"
+            f"  existing timepoints: {[t for _, t in existing.timepoints]}\n"
+            f"  proposed timepoints: {[t for _, t in validated.timepoints]}\n"
+            "Show the user both and get explicit approval, then call again "
+            "with overwrite=true."
+        )
 
     problems: List[str] = []
     if SESSION.icp_run is not None:
         problems = check_against_run(validated, SESSION.icp_run.labels)
+        unresolved = [p for p in problems if "unknown" in p]
+        if unresolved:
+            raise ToolError(
+                f"Cannot save with unresolved roles: {unresolved} "
+                "Ask the user what these rows are. Do not mark a row unknown "
+                "to get past a validation error about a different field."
+            )
+
+    save_config(validated, path)
+    SESSION.config = validated
+    SESSION.config_path = path
 
     return {
-        "saved_to": str(path.relative_to(ROOT)),
+        "saved_to": _display(path),
         "confirmation": validated.describe(),
         "warnings": validated.warnings(),
         "label_mismatches": problems,
@@ -119,16 +160,40 @@ def _save_run_config(config: dict) -> dict:
 
 
 def _load_run_config(path: str) -> dict:
-    validated = load_config(ROOT / path)
+    # Resolve against RUNS_DIR when given a bare name, so a redirected
+    # RUNS_DIR (as the eval sandbox does) is actually honoured.
+    candidate = RUNS_DIR / Path(path).name
+    target = candidate if candidate.exists() else ROOT / path
+    validated = load_config(target)
     SESSION.config = validated
-    SESSION.config_path = ROOT / path
+    SESSION.config_path = target
     return {
         "confirmation": validated.describe(),
         "warnings": validated.warnings(),
     }
 
 
-def _compute_permeation() -> dict:
+def _quality_checks() -> dict:
+    if SESSION.config is None:
+        raise ToolError("No config in this session. Save or load one first.")
+    if SESSION.icp_run is None:
+        SESSION.icp_run = load(ROOT / SESSION.config.raw_file)
+
+    report = run_qc(SESSION.icp_run, SESSION.config)
+    SESSION.qc = report
+    return {
+        "status": report.status,
+        "summary": report.summary(),
+        "blocking": report.blocking,
+        "working_loq_ppm": {k: round(v, 5) for k, v in report.working_loq_ppm.items()},
+        "checks": [{"name": c.name, "status": c.status, "detail": c.detail}
+                   for c in report.checks],
+        "note": ("'not_assessed' means the check could not run, not that it "
+                 "passed. Say so explicitly when reporting."),
+    }
+
+
+def _compute_permeation(acknowledge_qc_failures: bool = False) -> dict:
     if SESSION.config is None:
         raise ToolError("No config in this session. Save or load one first.")
 
@@ -137,8 +202,24 @@ def _compute_permeation() -> dict:
     ) is False:
         SESSION.icp_run = load(ROOT / SESSION.config.raw_file)
 
+    report = SESSION.qc or run_qc(SESSION.icp_run, SESSION.config)
+    SESSION.qc = report
+    if report.blocking and not acknowledge_qc_failures:
+        raise ToolError(
+            "Quality checks failed. Computing a flux from this run would "
+            "produce a number that looks fine and is not defensible.\n\n"
+            + report.summary()
+            + "\n\nShow this to the user. Only call again with "
+              "acknowledge_qc_failures=true if they explicitly say to proceed "
+              "anyway, and say in the report that QC failed."
+        )
+
+    # The working LOQ from calibration residuals is a better below-limit
+    # threshold than the instrument's own optimistic LOD.
+    working_loq = pd.Series(report.working_loq_ppm) if report.working_loq_ppm \
+        else SESSION.icp_run.loq
     result = compute(SESSION.icp_run.concentrations, SESSION.config,
-                     loq=SESSION.icp_run.loq)
+                     loq=working_loq)
     SESSION.result = result
 
     return {
@@ -159,6 +240,8 @@ def _compute_permeation() -> dict:
             for e, f in result.fits.items()
         },
         "notes": result.notes,
+        "qc_status": report.status,
+        "qc_not_assessed": [c.name for c in report.not_assessed],
         "policy_applied": {
             "baseline_subtract": SESSION.config.policy.baseline_subtract,
             "below_loq": SESSION.config.policy.below_loq,
@@ -205,13 +288,27 @@ def _refit_flux(element: str, start_index: int, end_index: int) -> dict:
     }
 
 
+def _write_report() -> dict:
+    if SESSION.result is None:
+        raise ToolError("Nothing computed yet in this session.")
+    outdir = OUT_DIR / SESSION.config.experiment_id
+    written = write_all(SESSION.result, SESSION.qc, outdir, ROOT,
+                        figures=SESSION.figures or None)
+    return {
+        "files": {k: _display(v) for k, v in written.items()},
+        "note": ("results.json carries the raw file's SHA-256, the code commit, "
+                 "every declared parameter and the QC verdict. It is what makes "
+                 "these numbers reproducible."),
+    }
+
+
 def _render_plots() -> dict:
     if SESSION.result is None:
         raise ToolError("Nothing computed yet in this session.")
     outdir = OUT_DIR / SESSION.config.experiment_id
     SESSION.figures = render_all(SESSION.result, outdir)
     return {
-        "figures": {k: str(v.relative_to(ROOT)) for k, v in SESSION.figures.items()},
+        "figures": {k: _display(v) for k, v in SESSION.figures.items()},
         "note": "The fit diagnostic shows which points were used (filled) and "
                 "excluded (hollow).",
     }
@@ -344,7 +441,12 @@ TOOLS: List[Dict[str, Any]] = [
                     },
                     "required": ["experiment_id", "raw_file", "cell",
                                  "dilution_factor", "samples"],
-                }
+                },
+                "overwrite": {
+                    "type": "boolean",
+                    "description": "Set true only after the user has seen the "
+                                   "existing config and approved replacing it.",
+                },
             },
             "required": ["config"],
         },
@@ -362,14 +464,37 @@ TOOLS: List[Dict[str, Any]] = [
         },
     },
     {
+        "name": "run_quality_checks",
+        "description": (
+            "Assess whether the run is trustworthy before computing anything: "
+            "calibration quality, the working detection limit derived from "
+            "calibration residuals, check-standard recovery, rinse carryover "
+            "and replicate precision. Each check returns pass, warn, fail or "
+            "not_assessed. 'not_assessed' means it could not be run -- report "
+            "that plainly rather than implying it passed."
+        ),
+        "input_schema": {"type": "object", "properties": {}},
+    },
+    {
         "name": "compute_permeation",
         "description": (
             "Run the permeation and flux calculation using the saved config. Call "
             "this only after the user has seen the configuration echo and approved "
-            "it. Returns accumulated permeation per element and the fitted flux. "
+            "it. Quality checks run first and a failure blocks the calculation. "
+            "Returns accumulated permeation per element and the fitted flux. "
             "Report the returned numbers exactly; never compute them yourself."
         ),
-        "input_schema": {"type": "object", "properties": {}},
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "acknowledge_qc_failures": {
+                    "type": "boolean",
+                    "description": "Set true only after showing the user the QC "
+                                   "failures and receiving explicit instruction "
+                                   "to proceed regardless.",
+                }
+            },
+        },
     },
     {
         "name": "refit_flux",
@@ -392,6 +517,16 @@ TOOLS: List[Dict[str, Any]] = [
         },
     },
     {
+        "name": "write_report",
+        "description": (
+            "Write the outputs for the computed run: a workbook mirroring the "
+            "analysis tables, a markdown report, and results.json carrying full "
+            "provenance (raw file hash, code commit, declared parameters, QC "
+            "verdict). Call render_plots first so the figures are referenced."
+        ),
+        "input_schema": {"type": "object", "properties": {}},
+    },
+    {
         "name": "render_plots",
         "description": (
             "Write the figures for the computed run: permeation curves, the fit "
@@ -410,9 +545,11 @@ DISPATCH = {
     "inspect_workbook": _inspect_workbook,
     "save_run_config": _save_run_config,
     "load_run_config": _load_run_config,
+    "run_quality_checks": _quality_checks,
     "compute_permeation": _compute_permeation,
     "refit_flux": _refit_flux,
     "render_plots": _render_plots,
+    "write_report": _write_report,
 }
 
 
@@ -427,6 +564,12 @@ def execute(name: str, arguments: dict) -> Tuple[str, bool]:
         return f"No such tool: {name!r}. Available: {sorted(DISPATCH)}", True
     try:
         return json.dumps(DISPATCH[name](**arguments), indent=2, default=str), False
+    except ValidationError as exc:
+        # Pydantic's default repr is long and buries the field name. Give the
+        # model the field path and the reason, nothing else.
+        lines = [f"{'.'.join(str(p) for p in e['loc'])}: {e['msg']}"
+                 for e in exc.errors()]
+        return "Config rejected:\n  " + "\n  ".join(lines), True
     except Exception as exc:
         return f"{type(exc).__name__}: {exc}", True
 
